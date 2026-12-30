@@ -2350,6 +2350,9 @@ export function activateFallthroughEffect(
   instance: VaporComponentInstance,
 ): void {
   instance.hasFallthrough = FallthroughKind.REACTIVE
+  // past the initial write: the root hands the effect the own value an attr
+  // replaces (see `holdOwnValue`)
+  ;(instance.block as any).$dprops$ ||= EMPTY_OBJ
   const prev = setCurrentInstance(
     instance,
     __DEV__ ? instance.renderScope : undefined,

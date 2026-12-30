@@ -98,6 +98,7 @@ type TargetElement = Element & {
   value?: string
   _value?: any
   $dprops?: Record<string, any>
+  $dprops$?: Record<string, any>
   /**
    * @internal
    */
@@ -129,19 +130,40 @@ export function setProp(el: any, key: string, value: any): void {
 const getPropCache = (el: any, key: '$ac' | '$pc'): Record<string, any> =>
   isApplyingFallthroughProps ? {} : el[key] || (el[key] = {})
 
-// What a root falls back to for a key the fallthrough drops. Its class, style
-// and listeners are merged with the fallthrough ones instead.
-const getOwnValue = (
-  { $ac = EMPTY_OBJ, $pc = EMPTY_OBJ }: any,
+// Records a root's own value for a key its fallthrough covers. When the attrs
+// just gained the key, the element shows the last own value until the
+// fallthrough effect runs: if it changes here, that effect gets it as the value
+// it replaces.
+function holdOwnValue(
+  el: any,
   key: string,
-): any =>
-  isFunctionalFallthroughKey(key)
-    ? null
-    : key in $pc
-      ? $pc[key]
-      : key in $ac
-        ? $ac[key]
-        : null
+  value: any,
+  cacheKey: '$ac' | '$pc',
+): boolean | undefined {
+  if (shouldSkipFallthroughKey(el, key)) {
+    const cache = getPropCache(el, cacheKey)
+    const prevProps = el.$dprops$
+    if (prevProps && !hasOwn(prevProps, key) && value !== cache[key]) {
+      ;(el.$dprops$ = extend({}, prevProps))[key] = cache[key]
+    }
+    cache[key] = value
+    return true
+  }
+}
+
+// The cache with a root's own value for a key of the fallthrough: what the key
+// replaces when the attrs gain it, and what the root falls back to when they
+// drop it. Its class, style and listeners are merged with the fallthrough ones
+// instead.
+const getOwnCache = (el: any, key: string): Record<string, any> | undefined =>
+  isApplyingFallthroughProps &&
+  !isFunctionalFallthroughKey(key) &&
+  (el.$pc && key in el.$pc ? el.$pc : el.$ac && key in el.$ac && el.$ac)
+
+const getOwnValue = (el: any, key: string): any => {
+  const cache = getOwnCache(el, key)
+  return cache ? cache[key] : null
+}
 
 function skipHydratedProp(
   el: any,
@@ -168,10 +190,7 @@ export function setAttr(
   isSVG: boolean = false,
   forceHydrate: boolean = true,
 ): void {
-  if (shouldSkipFallthroughKey(el, key)) {
-    getPropCache(el, '$ac')[key] = value
-    return
-  }
+  if (holdOwnValue(el, key, value, '$ac')) return
 
   // special case for <input v-model type="checkbox"> with
   // :true-value & :false-value
@@ -217,10 +236,7 @@ export function setDOMProp(
   forceHydrate: boolean = true,
   attrName?: string,
 ): void {
-  if (shouldSkipFallthroughKey(el, key)) {
-    getPropCache(el, '$pc')[key] = value
-    return
-  }
+  if (holdOwnValue(el, key, value, '$pc')) return
 
   const cache = getPropCache(el, '$pc')
   if (isHydrating && skipHydratedProp(el, key, value, forceHydrate, cache)) {
@@ -596,8 +612,8 @@ export function setValue(
   value: any,
   forceHydrate: boolean = true,
 ): void {
+  if (holdOwnValue(el, 'value', value, '$pc')) return
   if (el.$root) getPropCache(el, '$pc').value = value
-  if (shouldSkipFallthroughKey(el, 'value')) return
   const { tagName } = el
   // store value as _value as well since
   // non-string values will be stringified.
@@ -821,6 +837,7 @@ function doPatchDynamicProps(
 ): void {
   const cacheKey = isApplyingFallthroughProps ? '$dprops$' : '$dprops'
   const prevProps = el[cacheKey] as Record<string, any> | undefined
+  let restored = false
 
   if (prevProps) {
     for (const key in prevProps) {
@@ -829,13 +846,13 @@ function doPatchDynamicProps(
         !hasOwn(props, key) &&
         !isReservedProp(key)
       ) {
-        // not null first: an element loses the focus with its tabindex
-        setDynamicProp(
-          el,
-          key,
-          isApplyingFallthroughProps ? getOwnValue(el, key) : null,
-          isSVG,
-        )
+        // not null first: an element loses the focus with its tabindex.
+        // `value` waits for the other props, see below.
+        const own = getOwnValue(el, key)
+        if (own != null) restored = true
+        if (own == null || (key !== 'value' && own !== prevProps[key])) {
+          setDynamicProp(el, key, own, isSVG)
+        }
       }
     }
   }
@@ -846,14 +863,16 @@ function doPatchDynamicProps(
     // Events and objects can have stable identity with mutable internals, so
     // only skip unchanged primitive values. Object attrs and DOM props are
     // compared by their cache, or here for a fallthrough, which has none.
+    // A key the fallthrough takes over replaces the root's own value.
+    const prev =
+      prevProps && (hasOwn(prevProps, key) ? prevProps : getOwnCache(el, key))
     if (
-      prevProps &&
-      hasOwn(prevProps, key) &&
+      prev &&
       !isOn(key) &&
       (value == null ||
         typeof value !== 'object' ||
         (isApplyingFallthroughProps && !isFunctionalFallthroughKey(key))) &&
-      Object.is(prevProps[key], value)
+      Object.is(prev[key], value)
     ) {
       continue
     }
@@ -869,11 +888,17 @@ function doPatchDynamicProps(
   }
   // like vdom, set value after the other props since it can depend on them,
   // e.g. min/max of a range input (#2325, #4024), even if it is unchanged
-  if (hasOwn(props, 'value')) {
+  const hasValue = hasOwn(props, 'value')
+  const value = hasValue
+    ? props.value
+    : restored
+      ? getOwnValue(el, 'value')
+      : null
+  if (hasValue || value != null) {
     setDynamicProp(
       el,
       'value',
-      props.value,
+      value,
       isSVG,
       isHydrating
         ? staticKeys === true || !!(staticKeys && staticKeys.includes('value'))

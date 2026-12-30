@@ -4033,6 +4033,141 @@ describe('attribute fallthrough', () => {
     expect(seen).toEqual(['b', 'a'])
   })
 
+  // setting an attr again can clear a canvas, reload an iframe or undo what the
+  // user did to a details or checkbox
+  test('does not set an attr again when the fallthrough has the value of the root', async () => {
+    const seen: Record<string, string[]> = { vdom: [], vapor: [] }
+    await renderParity(
+      {
+        Child: `<template>
+          <details :open="data.open" :data-x="data.own" />
+        </template>`,
+        App: `<template>
+          <components.Child v-bind="data.attrs" />
+        </template>`,
+      },
+      () => ref<any>({ open: true, own: 'a', attrs: {} }),
+      async (data, root, mode) => {
+        let writes: (string | null)[] = []
+        const observer = new MutationObserver(records => {
+          writes.push(...records.map(r => r.attributeName))
+        })
+        observer.observe(root, { attributes: true, subtree: true })
+        for (const change of [
+          { attrs: { open: true, 'data-x': 'a' } },
+          { attrs: {} },
+          // the root gets the value in the same tick
+          { own: 'b', attrs: { 'data-x': 'b' } },
+          // the root gets the value while the fallthrough covers it
+          { attrs: { 'data-x': 'c' } },
+          { own: 'c' },
+          { attrs: {} },
+          // the root gives the value up in the same tick: removing it first
+          // would take the focus off an element with a tabindex
+          { own: null, attrs: { 'data-x': 'c' } },
+        ]) {
+          writes = []
+          Object.assign(data.value, change)
+          await nextTick()
+          await nextTick()
+          const x = root.firstElementChild!.getAttribute('data-x')
+          seen[mode].push(`${x} [${writes}]`)
+        }
+        observer.disconnect()
+      },
+    )
+    expect(seen.vapor).toEqual(seen.vdom)
+    expect(seen.vdom).toEqual([
+      'a []',
+      'a []',
+      'b [data-x]',
+      'c [data-x]',
+      'c []',
+      'c []',
+      'c []',
+    ])
+  })
+
+  // neither runs its setter again when the attrs take the key over
+  test.each([
+    ['a v-bind object', 'v-bind="data.own"'],
+    ['a v-once binding', `v-once :data-x="data.own['data-x']"`],
+  ])(
+    'does not set an attr again when the fallthrough has the value of %s',
+    async (_, binding) => {
+      const writes: Record<string, number> = { vdom: 0, vapor: 0 }
+      await renderParity(
+        {
+          Child: `<template>
+            <div ${binding} />
+          </template>`,
+          App: `<template>
+            <components.Child v-bind="data.attrs" />
+          </template>`,
+        },
+        () => ref<any>({ own: { 'data-x': 'a' }, attrs: {} }),
+        async (data, root, mode) => {
+          const observer = new MutationObserver(records => {
+            writes[mode] += records.length
+          })
+          observer.observe(root, { attributes: true, subtree: true })
+          for (const attrs of [{ 'data-x': 'a' }, {}]) {
+            data.value.attrs = attrs
+            await nextTick()
+            await nextTick()
+          }
+          observer.disconnect()
+          expect(root.innerHTML).toBe('<div data-x="a"></div>')
+        },
+      )
+      expect(writes).toEqual({ vdom: 0, vapor: 0 })
+    },
+  )
+
+  test('removes a static root attr the fallthrough takes over with null', async () => {
+    const seen = await attrParity(
+      {
+        Child: `<template>
+          <div id="a" />
+        </template>`,
+        App: `<template>
+          <components.Child v-bind="data.attrs" />
+        </template>`,
+      },
+      () => ref<any>({ attrs: {} }),
+      [data => (data.value.attrs = { id: null })],
+    )
+    expect(seen).toEqual(['id="a"', ''])
+  })
+
+  test.each([
+    ['its value', ':value="data.value"', { max: 20, value: 10 }, { max: 100 }],
+    [
+      'both',
+      'v-bind="{ value: data.value, max: data.max }"',
+      { value: 10, max: 20 },
+      {},
+    ],
+  ])(
+    'restores the value of a range input after its max when the fallthrough drops %s',
+    async (_, bindings, attrs, next) => {
+      const seen = await layerParity(
+        el => (el as HTMLInputElement).value,
+        {
+          Child: `<template>
+            <input type="range" ${bindings} />
+          </template>`,
+          App: `<template>
+            <components.Child v-bind="data.attrs" />
+          </template>`,
+        },
+        () => ref<any>({ value: 80, max: 100, attrs }),
+        [data => (data.value.attrs = next)],
+      )
+      expect(seen).toEqual(['10', '80'])
+    },
+  )
+
   test('does not set an unchanged fallthrough object again', async () => {
     const list = ['a']
     await renderParity(
